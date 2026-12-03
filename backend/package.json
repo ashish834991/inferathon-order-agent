@@ -1,0 +1,21 @@
+
+{
+  "name": "inferathon-order-agent-backend",
+  "version": "1.0.0",
+  "description": "MERN Agent for Track 1: Agentic Businesses in India",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "mongoose": "^8.8.3",
+    "multer": "^1.4.5-lts.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.7"
+  }
+}
