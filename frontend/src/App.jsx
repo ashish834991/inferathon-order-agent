@@ -12,7 +12,7 @@ const SAMPLE_PROMPTS = [
   '3 dabba namkeen aur 10 packet atta chahiye'
 ];
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api').replace(/\/+$/, '');
+const API_BASE = 'https://inferathon-order-agent.onrender.com/api';
 
 async function fetchOrderDetail(orderId) {
   const res = await fetch(`${API_BASE}/orders/${encodeURIComponent(orderId)}`);
