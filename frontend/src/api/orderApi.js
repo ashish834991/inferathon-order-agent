@@ -1,5 +1,4 @@
-﻿const API_BASE = 'http://localhost:5000/api';
-
+﻿const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api').replace(/\/+$/, '');
 export async function fetchOrders(status = '') {
   const query = status ? `?status=${encodeURIComponent(status)}` : '';
   const res = await fetch(`${API_BASE}/orders${query}`);
