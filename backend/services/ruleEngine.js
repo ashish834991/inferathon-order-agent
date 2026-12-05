@@ -1,72 +1,150 @@
-﻿function evaluateOrderRules({ customer, items }) {
-  const threshold = Number(process.env.MATCH_CONFIDENCE_THRESHOLD || 0.75);
-  const autoApproveMax = Number(process.env.AUTO_APPROVE_MAX_AMOUNT || 10000);
+
+function evaluateOrderRules({ customer, items = [] }) {
+  const threshold = Number(
+    process.env.MATCH_CONFIDENCE_THRESHOLD || 0.75
+  );
+
+  const autoApproveMax = Number(
+    process.env.AUTO_APPROVE_MAX_AMOUNT || 10000
+  );
 
   const flags = [];
   let totalAmount = 0;
 
-  for (const item of items) {
-    totalAmount += Number(item.line_total || 0);
+  // Unknown customer must never get default credit.
+  if (!customer) {
+    flags.push({
+      code: 'UNKNOWN_CUSTOMER',
+      severity: 'BLOCK',
+      message: 'Customer identity could not be verified.'
+    });
+  }
 
-    if (!item.product_id || item.confidence < threshold) {
+  if (!items.length) {
+    flags.push({
+      code: 'EMPTY_ITEMS',
+      severity: 'BLOCK',
+      message: 'No order items extracted.'
+    });
+  }
+
+  for (const item of items) {
+    const qty = Number(item.requested_qty);
+    const price = Number(item.unit_price);
+    const stock = Number(item.stock_available);
+    const confidence = Number(item.confidence);
+
+    if (
+      !Number.isFinite(qty) ||
+      qty <= 0 ||
+      !Number.isFinite(price) ||
+      price < 0
+    ) {
+      flags.push({
+        code: 'INVALID_ORDER_ITEM',
+        severity: 'BLOCK',
+        message: `Invalid quantity or price for ${item.raw_segment}`
+      });
+      continue;
+    }
+
+    totalAmount += Number((qty * price).toFixed(2));
+
+    if (!item.product_id || confidence < threshold) {
       flags.push({
         code: 'LOW_MATCH_CONFIDENCE',
         severity: 'WARN',
-        message: `Low match confidence (${item.confidence}) for "${item.raw_segment}"`
+        message: `Product needs verification: ${item.raw_segment}`
       });
     }
 
-    if (item.product_id && item.requested_qty > item.stock_available) {
+    if (
+      item.product_id &&
+      (!Number.isFinite(stock) || qty > stock)
+    ) {
       flags.push({
         code: 'INSUFFICIENT_STOCK',
-        severity: 'WARN',
-        message: `Requested ${item.requested_qty} ${item.matched_unit} of ${item.sku_code}, but only ${item.stock_available} in stock`
+        severity: 'BLOCK',
+        message: `Insufficient stock for ${item.sku_code}`
       });
     }
   }
 
   totalAmount = Number(totalAmount.toFixed(2));
 
-  const creditLimit = Number(customer?.credit_limit ?? 50000);
-  const currentDue = Number(customer?.current_due ?? 0);
-  const projectedDue = Number((currentDue + totalAmount).toFixed(2));
-  const availableCredit = Number((creditLimit - currentDue).toFixed(2));
+  const creditLimit = customer
+    ? Number(customer.credit_limit)
+    : null;
 
-  if (projectedDue > creditLimit) {
-    flags.push({
-      code: 'CREDIT_LIMIT_EXCEEDED',
-      severity: 'BLOCK',
-      message: `Projected due ₹${projectedDue} exceeds credit limit ₹${creditLimit} (Available: ₹${availableCredit})`
-    });
+  const currentDue = customer
+    ? Number(customer.current_due)
+    : null;
+
+  let availableCredit = null;
+  let projectedDue = null;
+
+  if (customer) {
+    if (
+      !Number.isFinite(creditLimit) ||
+      !Number.isFinite(currentDue) ||
+      creditLimit < 0 ||
+      currentDue < 0
+    ) {
+      flags.push({
+        code: 'INVALID_CREDIT_DATA',
+        severity: 'BLOCK',
+        message: 'Customer credit information is invalid.'
+      });
+    } else {
+      availableCredit = Number(
+        (creditLimit - currentDue).toFixed(2)
+      );
+
+      projectedDue = Number(
+        (currentDue + totalAmount).toFixed(2)
+      );
+
+      if (projectedDue > creditLimit) {
+        flags.push({
+          code: 'CREDIT_LIMIT_EXCEEDED',
+          severity: 'BLOCK',
+          message: `Projected due ₹${projectedDue} exceeds credit limit ₹${creditLimit}`
+        });
+      }
+    }
   }
 
   if (totalAmount > autoApproveMax) {
     flags.push({
       code: 'HIGH_VALUE_ORDER',
       severity: 'WARN',
-      message: `Order total ₹${totalAmount} exceeds auto-approval cap ₹${autoApproveMax}`
+      message: `Order total ₹${totalAmount} requires human approval.`
     });
   }
 
-  if (items.length === 0) {
-    flags.push({
-      code: 'EMPTY_ITEMS',
-      severity: 'BLOCK',
-      message: 'No order items could be extracted from input'
-    });
-  }
+  const hasBlock = flags.some(
+    flag => flag.severity === 'BLOCK'
+  );
 
-  const hasBlock = flags.some((f) => f.severity === 'BLOCK');
-  const hasWarn = flags.some((f) => f.severity === 'WARN');
+  const hasWarn = flags.some(
+    flag => flag.severity === 'WARN'
+  );
+
+  const needsClarification = flags.some(
+    flag => flag.code === 'LOW_MATCH_CONFIDENCE'
+  );
 
   let decision = 'AUTO_APPROVED';
   let status = 'APPROVED';
   let requiresHumanApproval = false;
 
-  if (hasBlock) {
-    decision = 'REJECTED';
-    status = 'REJECTED';
-    requiresHumanApproval = false;
+  if (needsClarification) {
+    decision = 'NEEDS_CLARIFICATION';
+    status = 'NEEDS_CLARIFICATION';
+  } else if (hasBlock) {
+    decision = 'HOLD_FOR_REVIEW';
+    status = 'HOLD';
+    requiresHumanApproval = true;
   } else if (hasWarn) {
     decision = 'NEEDS_HUMAN_APPROVAL';
     status = 'PENDING_APPROVAL';
@@ -75,12 +153,14 @@
 
   return {
     total_amount: totalAmount,
+
     credit_summary: {
       credit_limit: creditLimit,
       current_due: currentDue,
       available_credit: availableCredit,
       projected_due: projectedDue
     },
+
     flags,
     decision,
     status,
