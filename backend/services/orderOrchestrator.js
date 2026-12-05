@@ -1,728 +1,636 @@
 
-const mongoose = require('mongoose');
+const mongoose = require("mongoose");
 
-const Order = require('../models/Order');
-const AuditLog = require('../models/AuditLog');
-const Product = require('../models/Product');
-const Customer = require('../models/Customer');
+const Order = require("../models/Order");
+const AuditLog = require("../models/AuditLog");
+const Product = require("../models/Product");
+const Customer = require("../models/Customer");
 
-const { extractAndMatchOrder } = require('./sieService');
-const { evaluateOrderRules } = require('./ruleEngine');
+const {
+  extractAndMatchOrder,
+} = require("./sieService");
 
-// Generate unique order ID
-function generateOrderId() {
-  const stamp = Date.now().toString(36).toUpperCase();
-  const rand = Math.floor(100 + Math.random() * 900);
-  return `ORD-${stamp}-${rand}`;
-}
+const {
+  evaluateOrderRules,
+} = require("./ruleEngine");
 
-// Standard error helper
-function createError(message, statusCode = 400) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-}
+// --------------------------------------------------
+// Helpers
+// --------------------------------------------------
 
-// Audit logging
-async function logAudit(
+const createOrderId = () => {
+  return `ORD-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+};
+
+const normalizeUnit = (unit) => {
+  return String(unit || "")
+    .trim()
+    .toLowerCase();
+};
+
+const getCustomerId = (customer) => {
+  if (!customer) return null;
+
+  if (customer._id) return customer._id;
+
+  return customer;
+};
+
+const getErrorMessage = (error) => {
+  return error?.message || "Unknown error";
+};
+
+const writeAuditLog = async (
+  action,
   orderId,
-  step,
-  capabilityUsed,
-  status,
   details = {},
   session = null
-) {
-  const data = {
+) => {
+  const auditData = {
+    action,
     order_id: orderId,
-    step,
-    capability_used: capabilityUsed,
-    status,
-    details
+    details,
   };
 
   if (session) {
-    const result = await AuditLog.create([data], { session });
-    return result[0];
+    await AuditLog.create([auditData], { session });
+  } else {
+    await AuditLog.create(auditData);
   }
+};
 
-  return AuditLog.create(data);
-}
+// --------------------------------------------------
+// Customer verification
+// --------------------------------------------------
 
-// Normalize units for safe inventory updates
-function normalizeUnit(unit = '') {
-  const value = String(unit).toLowerCase().trim();
-
-  const aliases = {
-    boxes: 'box',
-    peti: 'box',
-    carton: 'box',
-    ctn: 'box',
-
-    packs: 'pack',
-    packet: 'pack',
-    packets: 'pack',
-    pkt: 'pack',
-
-    kgs: 'kg',
-    kilogram: 'kg',
-    kilograms: 'kg',
-
-    litre: 'ltr',
-    liter: 'ltr',
-    liters: 'ltr',
-    litres: 'ltr',
-
-    pcs: 'unit',
-    pc: 'unit',
-    pieces: 'unit',
-    units: 'unit'
-  };
-
-  return aliases[value] || value;
-}
-
-// Verify requested quantity and unit
-function validateOrderItem(item) {
-  const quantity = Number(item.requested_qty);
-
-  if (!Number.isFinite(quantity) || quantity <= 0) {
-    throw createError(
-      `Invalid quantity for ${item.product_name}`
-    );
-  }
-
-  const requestedUnit = normalizeUnit(item.requested_unit);
-  const matchedUnit = normalizeUnit(item.matched_unit);
-
-  if (
-    requestedUnit &&
-    matchedUnit &&
-    requestedUnit !== matchedUnit
-  ) {
-    throw createError(
-      `Unit mismatch for ${item.product_name}: requested ${requestedUnit}, catalog unit ${matchedUnit}`
-    );
-  }
-}
-
-// Verify customer identity explicitly
-function isCustomerIdentified(
-  customer,
-  rawText,
+const verifyCustomer = async ({
   customerId,
-  customerPhone
-) {
-  if (!customer) return false;
+  customerPhone,
+  customer,
+}) => {
+  if (customer) {
+    return Customer.findById(getCustomerId(customer));
+  }
 
-  if (customerId || customerPhone) return true;
+  if (customerId) {
+    return Customer.findOne({
+      customer_id: String(customerId).trim(),
+    });
+  }
 
-  const text = String(rawText || '').toLowerCase();
+  if (customerPhone) {
+    return Customer.findOne({
+      phone: String(customerPhone).trim(),
+    });
+  }
 
-  return (
-    text.includes(String(customer.customer_id || '').toLowerCase()) ||
-    text.includes(String(customer.name || '').toLowerCase()) ||
-    text.includes(String(customer.phone || '').toLowerCase())
-  );
-}
+  // Never select the first customer as a fallback.
+  return null;
+};
 
-// Refresh latest customer and product information
-async function refreshOrderData(
+// --------------------------------------------------
+// Refresh product and customer information
+// --------------------------------------------------
+
+const refreshOrderData = async (
   items,
   customer,
-  session = null
-) {
-  const freshItems = [];
+  session
+) => {
+  const refreshedItems = [];
 
   for (const item of items || []) {
-    const updated = { ...item };
+    const productId = item.product_id;
 
-    if (item.product_id) {
-      let query = Product.findById(item.product_id);
+    let product = null;
 
-      if (session) query = query.session(session);
-
-      const product = await query;
-
-      if (product) {
-        updated.product_id = product._id;
-        updated.sku_code = product.sku_code;
-        updated.product_name = product.name;
-        updated.unit_price = Number(product.price);
-        updated.matched_unit = product.unit;
-        updated.stock_available = Number(product.stock_qty);
-        updated.line_total = Number(
-          (
-            Number(updated.requested_qty) *
-            Number(product.price)
-          ).toFixed(2)
-        );
-      } else {
-        updated.product_id = null;
-        updated.sku_code = null;
-        updated.confidence = 0;
-        updated.stock_available = 0;
-      }
+    if (productId) {
+      product = await Product.findById(productId).session(session);
     }
 
-    freshItems.push(updated);
+    if (!product && item.sku_code) {
+      product = await Product.findOne({
+        sku_code: item.sku_code,
+      }).session(session);
+    }
+
+    if (!product) {
+      refreshedItems.push({
+        ...item.toObject?.() || item,
+        product_id: null,
+        stock_available: 0,
+        confidence: 0,
+      });
+
+      continue;
+    }
+
+    refreshedItems.push({
+      ...item.toObject?.() || item,
+      product_id: product._id,
+      sku_code: product.sku_code,
+      product_name: product.name,
+      unit_price: product.price,
+      matched_unit: product.unit,
+      stock_available: product.stock_qty,
+    });
   }
 
-  let freshCustomer = null;
+  let refreshedCustomer = null;
 
-  if (customer?._id) {
-    let query = Customer.findById(customer._id);
-
-    if (session) query = query.session(session);
-
-    freshCustomer = await query;
+  if (customer) {
+    refreshedCustomer = await Customer.findById(
+      getCustomerId(customer)
+    ).session(session);
   }
 
   return {
-    items: freshItems,
-    customer: freshCustomer
+    items: refreshedItems,
+    customer: refreshedCustomer,
   };
-}
+};
 
-// Additional unit safety checks
-function addUnitValidationFlags(ruleResult, items) {
-  for (const item of items) {
-    if (!item.product_id) continue;
+// --------------------------------------------------
+// Unit validation
+// --------------------------------------------------
 
-    const requested = normalizeUnit(item.requested_unit);
-    const matched = normalizeUnit(item.matched_unit);
+const addUnitValidationFlags = (items, flags = []) => {
+  const updatedFlags = [...flags];
 
-    if (requested && matched && requested !== matched) {
-      ruleResult.flags.push({
-        code: 'UNIT_MISMATCH',
-        severity: 'BLOCK',
-        message: `Unit mismatch for ${item.product_name}`
+  for (const item of items || []) {
+    const requestedUnit = normalizeUnit(item.requested_unit);
+    const matchedUnit = normalizeUnit(item.matched_unit);
+
+    if (
+      requestedUnit &&
+      matchedUnit &&
+      requestedUnit !== matchedUnit
+    ) {
+      updatedFlags.push({
+        severity: "BLOCK",
+        code: "UNIT_MISMATCH",
+        message: `Unit mismatch for ${item.product_name || "product"}. Requested: ${requestedUnit}, available unit: ${matchedUnit}.`,
       });
     }
   }
 
-  return ruleResult;
-}
+  return updatedFlags;
+};
 
-// Atomic inventory deduction and customer credit update
-async function commitInventoryAndCredit(
+// --------------------------------------------------
+// Atomic inventory and credit update
+// --------------------------------------------------
+
+const commitInventoryAndCredit = async (
   items,
-  customerId,
+  customer,
   totalAmount,
   session
-) {
-  if (!customerId) {
-    throw createError('Verified customer is required');
+) => {
+  if (!customer) {
+    throw new Error("Customer verification is required.");
   }
 
-  // Validate all items before changing inventory
-  for (const item of items) {
-    if (!item.product_id) {
-      throw createError(
-        `Unmatched product: ${item.product_name}`
-      );
+  // Recheck customer credit limit inside transaction.
+  const updatedCustomer = await Customer.findOneAndUpdate(
+    {
+      _id: customer._id,
+      $expr: {
+        $lte: [
+          {
+            $add: [
+              "$current_due",
+              totalAmount,
+            ],
+          },
+          "$credit_limit",
+        ],
+      },
+    },
+    {
+      $inc: {
+        current_due: totalAmount,
+      },
+    },
+    {
+      new: true,
+      session,
     }
+  );
 
-    validateOrderItem(item);
+  if (!updatedCustomer) {
+    throw new Error(
+      "Credit limit exceeded or customer record changed."
+    );
   }
 
-  // Atomically deduct stock
-  for (const item of items) {
+  // Deduct stock atomically.
+  for (const item of items || []) {
     const quantity = Number(item.requested_qty);
+
+    if (
+      !item.product_id ||
+      !Number.isFinite(quantity) ||
+      quantity <= 0
+    ) {
+      throw new Error("Invalid product or quantity.");
+    }
 
     const updatedProduct = await Product.findOneAndUpdate(
       {
         _id: item.product_id,
-        stock_qty: { $gte: quantity }
+        stock_qty: {
+          $gte: quantity,
+        },
       },
       {
-        $inc: { stock_qty: -quantity }
+        $inc: {
+          stock_qty: -quantity,
+        },
       },
       {
         new: true,
         session,
-        runValidators: true
       }
     );
 
     if (!updatedProduct) {
-      throw createError(
-        `Insufficient stock or product unavailable: ${item.product_name}`,
-        409
+      throw new Error(
+        `Insufficient stock for ${item.product_name || item.sku_code}.`
       );
     }
   }
 
-  // Fetch latest customer credit information
-  const customer = await Customer.findById(customerId).session(session);
+  return updatedCustomer;
+};
 
-  if (!customer) {
-    throw createError('Customer not found', 404);
-  }
+// --------------------------------------------------
+// Build order payload
+// --------------------------------------------------
 
-  const currentDue = Number(customer.current_due);
-  const creditLimit = Number(customer.credit_limit);
-
-  if (
-    !Number.isFinite(currentDue) ||
-    !Number.isFinite(creditLimit) ||
-    currentDue < 0 ||
-    creditLimit < 0
-  ) {
-    throw createError('Invalid customer credit information');
-  }
-
-  // Atomic credit limit protection
-  const updatedCustomer = await Customer.updateOne(
-    {
-      _id: customerId,
-      current_due: currentDue,
-      credit_limit: creditLimit,
-      $expr: {
-        $lte: [
-          { $add: ['$current_due', totalAmount] },
-          '$credit_limit'
-        ]
-      }
-    },
-    {
-      $inc: { current_due: totalAmount }
-    },
-    { session }
-  );
-
-  if (updatedCustomer.modifiedCount !== 1) {
-    throw createError(
-      'Credit limit exceeded or customer credit changed. Please review again.',
-      409
-    );
-  }
-
-  return true;
-}
-
-// Build common order payload
-function buildOrderPayload({
+const buildOrderPayload = ({
   orderId,
   inputType,
-  combinedText,
-  fileMeta,
+  rawInput,
+  extracted,
+  items,
   customer,
-  sieResult,
-  ruleResult
-}) {
+  ruleResult,
+}) => {
   return {
     order_id: orderId,
+
     customer: customer?._id || null,
-    customer_id: customer?.customer_id || 'UNKNOWN',
-    customer_name: customer?.name || 'Unknown Retailer',
+    customer_id: customer?.customer_id || null,
+    customer_name: customer?.name || null,
 
-    input_type: inputType,
-    raw_input: combinedText,
-    attachment_meta: fileMeta || null,
+    input_type: inputType || "text",
+    raw_input: rawInput,
 
-    detected_language: sieResult.detected_language,
-    items: sieResult.items,
+    detected_language:
+      extracted?.detected_language || "en",
 
-    total_amount: ruleResult.total_amount,
-    credit_snapshot: ruleResult.credit_summary,
-    flags: ruleResult.flags,
+    items,
 
-    decision: ruleResult.decision,
-    status: ruleResult.status,
+    total_amount: ruleResult?.totalAmount || 0,
+
+    credit_snapshot: customer
+      ? {
+          credit_limit: customer.credit_limit,
+          current_due: customer.current_due,
+        }
+      : {},
+
+    flags: ruleResult?.flags || [],
+
+    decision: ruleResult?.decision || "HOLD",
+    status: ruleResult?.status || "HOLD",
+
     requires_human_approval:
-      ruleResult.requires_human_approval
-  };
-}
+      ruleResult?.status !== "APPROVED",
 
+    approval_history: [],
+  };
+};
+
+// --------------------------------------------------
 // Process incoming order
-async function processIncomingOrder({
-  inputType = 'text',
-  rawText = '',
-  fileMeta = null,
-  customerId = '',
-  customerPhone = ''
-}) {
-  const orderId = generateOrderId();
+// --------------------------------------------------
 
-  const combinedText = [
-    rawText,
-    fileMeta?.transcript
-      ? `Audio Transcript: ${fileMeta.transcript}`
-      : '',
-    fileMeta?.extractedText
-      ? `Document Text: ${fileMeta.extractedText}`
-      : ''
-  ]
-    .filter(Boolean)
-    .join('\n');
+const processIncomingOrder = async ({
+  text,
+  audioTranscript,
+  extractedText,
+  inputType = "text",
+  customerId,
+  customerPhone,
+  attachmentMeta,
+}) => {
+  const orderId = createOrderId();
 
-  await logAudit(
+  const rawInput =
+    text ||
+    audioTranscript ||
+    extractedText ||
+    "";
+
+  if (!rawInput.trim()) {
+    throw new Error("Order input is empty.");
+  }
+
+  await writeAuditLog(
+    "ORDER_RECEIVED",
     orderId,
-    'INPUT_INGESTION',
-    'INGEST',
-    'INFO',
     {
-      input_type: inputType,
-      has_file: Boolean(fileMeta),
-      text_preview: combinedText.slice(0, 160)
+      inputType,
+      rawInput,
     }
   );
 
-  // SIE extraction and product matching
-  const sieResult = await extractAndMatchOrder({
-    rawText: combinedText,
-    customerId,
-    customerPhone
-  });
-
-  // Do not trust automatic fallback customer selection
-  let customer = sieResult.customer;
-
-  if (
-    !isCustomerIdentified(
-      customer,
-      combinedText,
+  // Extract products and customer information.
+  const extracted = await extractAndMatchOrder(
+    rawInput,
+    {
       customerId,
-      customerPhone
-    )
-  ) {
-    customer = null;
-  }
-
-  // Refresh catalog and credit information
-  const refreshed = await refreshOrderData(
-    sieResult.items,
-    customer
-  );
-
-  sieResult.items = refreshed.items;
-  customer = refreshed.customer;
-
-  await logAudit(
-    orderId,
-    'SEMANTIC_EXTRACTION_AND_MATCH',
-    'SUPERLINKED_SIE',
-    'INFO',
-    {
-      provider: sieResult.sie_provider,
-      detected_language: sieResult.detected_language,
-      customer_id: customer?.customer_id || null,
-      items_count: sieResult.items.length
+      customerPhone,
     }
   );
 
-  // Business rule evaluation
-  let ruleResult = evaluateOrderRules({
-    customer,
-    items: sieResult.items
+  const identifiedCustomer = await verifyCustomer({
+    customerId,
+    customerPhone,
+    customer: extracted?.customer,
   });
 
-  ruleResult = addUnitValidationFlags(
-    ruleResult,
-    sieResult.items
-  );
+  // If customer could not be verified, do not use another customer.
+  const session = await mongoose.startSession();
 
-  // Recalculate decision after unit validation
-  if (
-    ruleResult.flags.some(
-      flag => flag.severity === 'BLOCK'
-    )
-  ) {
-    ruleResult.status = 'HOLD';
-    ruleResult.decision = 'HOLD_FOR_REVIEW';
-    ruleResult.requires_human_approval = true;
-  }
+  let createdOrder = null;
 
-  await logAudit(
-    orderId,
-    'RULE_AND_CREDIT_EVALUATION',
-    'RULE_ENGINE',
-    ruleResult.status === 'HOLD'
-      ? 'BLOCK'
-      : ruleResult.requires_human_approval
-        ? 'WARN'
-        : 'PASS',
-    {
-      decision: ruleResult.decision,
-      total_amount: ruleResult.total_amount,
-      flags: ruleResult.flags
-    }
-  );
-
-  const payload = buildOrderPayload({
-    orderId,
-    inputType,
-    combinedText,
-    fileMeta,
-    customer,
-    sieResult,
-    ruleResult
-  });
-
-  // Auto-approved orders must commit everything atomically
-  if (ruleResult.status === 'APPROVED') {
-    const session = await mongoose.startSession();
-
-    let orderDoc;
-
-    try {
-      await session.withTransaction(async () => {
-        await commitInventoryAndCredit(
-          sieResult.items,
-          customer._id,
-          ruleResult.total_amount,
-          session
-        );
-
-        const created = await Order.create(
-          [payload],
-          { session }
-        );
-
-        orderDoc = created[0];
-
-        await logAudit(
-          orderId,
-          'AUTO_COMMIT_INVENTORY_AND_CREDIT',
-          'EXECUTION',
-          'PASS',
-          {
-            committed_amount: ruleResult.total_amount
-          },
-          session
-        );
-      });
-    } finally {
-      await session.endSession();
-    }
-
-    const auditTrail = await AuditLog.find({
-      order_id: orderId
-    }).sort({ createdAt: 1 });
-
-    return {
-      order: orderDoc,
-      audit_trail: auditTrail
-    };
-  }
-
-  // HOLD / CLARIFICATION / HUMAN APPROVAL
-  // No stock or credit changes happen here.
-  const orderDoc = await Order.create(payload);
-
-  await logAudit(
-    orderId,
-    'ORDER_WAITING_FOR_REVIEW',
-    'HUMAN_IN_LOOP',
-    'WARN',
-    {
-      status: ruleResult.status,
-      decision: ruleResult.decision
-    }
-  );
-
-  const auditTrail = await AuditLog.find({
-    order_id: orderId
-  }).sort({ createdAt: 1 });
-
-  return {
-    order: orderDoc,
-    audit_trail: auditTrail
-  };
-}
-
-// Resolve human approval
-async function resolveHumanApproval(
-  orderId,
-  action,
-  reviewerNote = ''
-) {
-  if (!['APPROVE', 'REJECT'].includes(action)) {
-    throw createError(
-      'Action must be APPROVE or REJECT'
-    );
-  }
-
-  if (action === 'REJECT') {
-    const order = await Order.findOneAndUpdate(
-      {
-        order_id: orderId,
-        status: {
-          $in: [
-            'PENDING_APPROVAL',
-            'HOLD',
-            'NEEDS_CLARIFICATION'
-          ]
-        }
-      },
-      {
-        $set: {
-          status: 'REJECTED',
-          decision: 'HUMAN_REJECTED',
-          requires_human_approval: false,
-          reviewer_note: reviewerNote,
-          reviewed_at: new Date()
-        },
-        $push: {
-          approval_history: {
-            action: 'REJECT',
-            reviewer: 'HUMAN_REVIEWER',
-            note: reviewerNote,
-            timestamp: new Date()
-          }
-        }
-      },
-      { new: true }
-    );
-
-    if (!order) {
-      throw createError(
-        'Order not found or already finalized',
-        409
+  try {
+    await session.withTransaction(async () => {
+      const refreshed = await refreshOrderData(
+        extracted?.items || [],
+        identifiedCustomer,
+        session
       );
-    }
 
-    await logAudit(
+      const items = refreshed.items;
+      const customer = refreshed.customer;
+
+      let ruleResult = evaluateOrderRules({
+        items,
+        customer,
+      });
+
+      const flags = addUnitValidationFlags(
+        items,
+        ruleResult.flags || []
+      );
+
+      if (
+        flags.some((flag) => flag.severity === "BLOCK")
+      ) {
+        ruleResult = {
+          ...ruleResult,
+          flags,
+          decision: "HOLD",
+          status: "HOLD",
+        };
+      } else {
+        ruleResult.flags = flags;
+      }
+
+      // Inventory and credit are committed only for approved orders.
+      if (ruleResult.status === "APPROVED") {
+        if (!customer) {
+          throw new Error(
+            "Cannot approve an order without a verified customer."
+          );
+        }
+
+        const updatedCustomer =
+          await commitInventoryAndCredit(
+            items,
+            customer,
+            ruleResult.totalAmount,
+            session
+          );
+
+        // Store updated customer credit snapshot.
+        ruleResult = {
+          ...ruleResult,
+          customer: updatedCustomer,
+        };
+      }
+
+      const orderPayload = buildOrderPayload({
+        orderId,
+        inputType,
+        rawInput,
+        extracted,
+        items,
+        customer: ruleResult.customer || customer,
+        ruleResult,
+      });
+
+      orderPayload.attachment_meta = attachmentMeta || {};
+
+      const [order] = await Order.create(
+        [orderPayload],
+        { session }
+      );
+
+      await writeAuditLog(
+        "ORDER_PROCESSED",
+        orderId,
+        {
+          status: order.status,
+          decision: order.decision,
+          totalAmount: order.total_amount,
+        },
+        session
+      );
+
+      createdOrder = order;
+    });
+
+    return createdOrder;
+  } catch (error) {
+    await writeAuditLog(
+      "ORDER_PROCESSING_FAILED",
       orderId,
-      'HUMAN_APPROVAL_GATE',
-      'HUMAN_IN_LOOP',
-      'BLOCK',
       {
-        action,
-        reviewer_note: reviewerNote
+        error: getErrorMessage(error),
       }
     );
 
-    const auditTrail = await AuditLog.find({
-      order_id: orderId
-    }).sort({ createdAt: 1 });
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
 
-    return {
-      order,
-      audit_trail: auditTrail
-    };
+// --------------------------------------------------
+// Human approval / rejection
+// --------------------------------------------------
+
+const resolveHumanApproval = async ({
+  orderId,
+  action,
+  reviewer,
+  reviewerNote = "",
+}) => {
+  const normalizedAction = String(action || "")
+    .trim()
+    .toUpperCase();
+
+  if (!["APPROVE", "REJECT"].includes(normalizedAction)) {
+    throw new Error("Invalid approval action.");
   }
 
-  // Only PENDING_APPROVAL orders can be approved.
   const session = await mongoose.startSession();
 
-  let approvedOrder;
+  let updatedOrder = null;
 
   try {
     await session.withTransaction(async () => {
       const order = await Order.findOne({
         order_id: orderId,
-        status: 'PENDING_APPROVAL'
       }).session(session);
 
       if (!order) {
-        throw createError(
-          'Order is not eligible for approval. HOLD and clarification orders must be resolved first.',
-          409
+        throw new Error("Order not found.");
+      }
+
+      // Only pending orders can be approved or rejected.
+      if (order.status !== "PENDING_APPROVAL") {
+        throw new Error(
+          `Order cannot be reviewed in status: ${order.status}`
         );
       }
 
-      // Recheck current stock and customer credit
+      if (normalizedAction === "REJECT") {
+        order.status = "REJECTED";
+        order.decision = "REJECTED";
+        order.requires_human_approval = false;
+        order.reviewer_note = reviewerNote;
+        order.reviewed_at = new Date();
+
+        order.approval_history.push({
+          action: "REJECT",
+          reviewer: reviewer || "human-reviewer",
+          note: reviewerNote,
+          timestamp: new Date(),
+        });
+
+        await order.save({ session });
+
+        await writeAuditLog(
+          "ORDER_REJECTED",
+          orderId,
+          {
+            reviewer,
+            reviewerNote,
+          },
+          session
+        );
+
+        updatedOrder = order;
+        return;
+      }
+
+      // Refresh stock and customer before approval.
       const refreshed = await refreshOrderData(
         order.items,
         order.customer,
         session
       );
 
-      const freshCustomer = refreshed.customer;
-      const freshItems = refreshed.items;
+      const customer = refreshed.customer;
+      const items = refreshed.items;
 
-      let rules = evaluateOrderRules({
-        customer: freshCustomer,
-        items: freshItems
+      if (!customer) {
+        throw new Error(
+          "Verified customer not found. Approval blocked."
+        );
+      }
+
+      const ruleResult = evaluateOrderRules({
+        items,
+        customer,
       });
 
-      rules = addUnitValidationFlags(rules, freshItems);
-
-      // Never override safety blocks
-      const hardBlock = rules.flags.some(
-        flag => flag.severity === 'BLOCK'
+      const flags = addUnitValidationFlags(
+        items,
+        ruleResult.flags || []
       );
 
-      const clarificationRequired = rules.flags.some(
-        flag => flag.code === 'LOW_MATCH_CONFIDENCE'
-      );
-
-      if (hardBlock || clarificationRequired) {
-        throw createError(
-          'Approval blocked. Current stock, credit or product matching requires correction.',
-          409
+      if (
+        flags.some((flag) => flag.severity === "BLOCK") ||
+        ruleResult.status === "HOLD" ||
+        ruleResult.status === "REJECTED" ||
+        ruleResult.status === "NEEDS_CLARIFICATION"
+      ) {
+        throw new Error(
+          "Order has blocking issues. Resolve them before approval."
         );
       }
 
-      if (!freshCustomer) {
-        throw createError(
-          'Verified customer is required',
-          409
-        );
-      }
-
-      // Commit stock and credit inside the same transaction
       await commitInventoryAndCredit(
-        freshItems,
-        freshCustomer._id,
-        rules.total_amount,
+        items,
+        customer,
+        ruleResult.totalAmount,
         session
       );
 
-      order.items = freshItems;
-      order.total_amount = rules.total_amount;
-      order.credit_snapshot = rules.credit_summary;
-      order.flags = rules.flags;
+      order.items = items;
+      order.total_amount = ruleResult.totalAmount;
+      order.credit_snapshot = {
+        credit_limit: customer.credit_limit,
+        current_due: customer.current_due + ruleResult.totalAmount,
+      };
 
-      order.status = 'APPROVED';
-      order.decision = 'HUMAN_APPROVED';
+      order.flags = flags;
+      order.status = "APPROVED";
+      order.decision = "APPROVED";
       order.requires_human_approval = false;
-
       order.reviewer_note = reviewerNote;
       order.reviewed_at = new Date();
 
       order.approval_history.push({
-        action: 'APPROVE',
-        reviewer: 'HUMAN_REVIEWER',
+        action: "APPROVE",
+        reviewer: reviewer || "human-reviewer",
         note: reviewerNote,
-        timestamp: new Date()
+        timestamp: new Date(),
       });
 
       await order.save({ session });
 
-      await logAudit(
+      await writeAuditLog(
+        "ORDER_APPROVED",
         orderId,
-        'HUMAN_APPROVAL_GATE',
-        'HUMAN_IN_LOOP',
-        'PASS',
         {
-          action: 'APPROVE',
-          reviewer_note: reviewerNote,
-          committed_amount: rules.total_amount
+          reviewer,
+          totalAmount: ruleResult.totalAmount,
         },
         session
       );
+
+      updatedOrder = order;
     });
 
-    approvedOrder = await Order.findOne({
-      order_id: orderId
-    });
+    return updatedOrder;
   } finally {
     await session.endSession();
   }
+};
 
-  const auditTrail = await AuditLog.find({
-    order_id: orderId
-  }).sort({ createdAt: 1 });
-
-  return {
-    order: approvedOrder,
-    audit_trail: auditTrail
-  };
-}
+// --------------------------------------------------
+// Exports
+// --------------------------------------------------
 
 module.exports = {
   processIncomingOrder,
-  resolveHumanApproval
+  resolveHumanApproval,
 };
