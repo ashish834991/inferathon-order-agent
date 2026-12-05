@@ -6,49 +6,41 @@ const AuditLog = require("../models/AuditLog");
 const Product = require("../models/Product");
 const Customer = require("../models/Customer");
 
-const {
-  extractAndMatchOrder,
-} = require("./sieService");
-
-const {
-  evaluateOrderRules,
-} = require("./ruleEngine");
+const { extractAndMatchOrder } = require("./sieService");
+const { evaluateOrderRules } = require("./ruleEngine");
 
 // --------------------------------------------------
 // Helpers
 // --------------------------------------------------
 
-const createOrderId = () => {
-  return `ORD-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
-};
+const createOrderId = () =>
+  `ORD-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
-const normalizeUnit = (unit) => {
-  return String(unit || "")
-    .trim()
-    .toLowerCase();
-};
+const normalizeUnit = (unit) =>
+  String(unit || "").trim().toLowerCase();
 
-const getCustomerId = (customer) => {
-  if (!customer) return null;
+const getCustomerId = (customer) =>
+  customer?._id || customer || null;
 
-  if (customer._id) return customer._id;
+const getErrorMessage = (error) =>
+  error?.message || "Unknown error";
 
-  return customer;
-};
-
-const getErrorMessage = (error) => {
-  return error?.message || "Unknown error";
-};
+// --------------------------------------------------
+// Audit logging (matches AuditLog.js schema)
+// --------------------------------------------------
 
 const writeAuditLog = async (
-  action,
+  step,
   orderId,
   details = {},
-  session = null
+  session = null,
+  status = "INFO"
 ) => {
   const auditData = {
-    action,
     order_id: orderId,
+    step,
+    capability_used: "SIE",
+    status,
     details,
   };
 
@@ -84,28 +76,30 @@ const verifyCustomer = async ({
     });
   }
 
-  // Never select the first customer as a fallback.
   return null;
 };
 
 // --------------------------------------------------
-// Refresh product and customer information
+// Refresh products and customer from database
 // --------------------------------------------------
 
-const refreshOrderData = async (
-  items,
-  customer,
-  session
-) => {
+const refreshOrderData = async (items, customer, session) => {
   const refreshedItems = [];
 
   for (const item of items || []) {
-    const productId = item.product_id;
+    const itemData = item.toObject
+      ? item.toObject()
+      : { ...item };
 
     let product = null;
 
-    if (productId) {
-      product = await Product.findById(productId).session(session);
+    if (
+      item.product_id &&
+      mongoose.isValidObjectId(item.product_id)
+    ) {
+      product = await Product.findById(
+        item.product_id
+      ).session(session);
     }
 
     if (!product && item.sku_code) {
@@ -116,7 +110,7 @@ const refreshOrderData = async (
 
     if (!product) {
       refreshedItems.push({
-        ...item.toObject?.() || item,
+        ...itemData,
         product_id: null,
         stock_available: 0,
         confidence: 0,
@@ -126,7 +120,7 @@ const refreshOrderData = async (
     }
 
     refreshedItems.push({
-      ...item.toObject?.() || item,
+      ...itemData,
       product_id: product._id,
       sku_code: product.sku_code,
       product_name: product.name,
@@ -136,13 +130,11 @@ const refreshOrderData = async (
     });
   }
 
-  let refreshedCustomer = null;
-
-  if (customer) {
-    refreshedCustomer = await Customer.findById(
-      getCustomerId(customer)
-    ).session(session);
-  }
+  const refreshedCustomer = customer
+    ? await Customer.findById(
+        getCustomerId(customer)
+      ).session(session)
+    : null;
 
   return {
     items: refreshedItems,
@@ -158,8 +150,13 @@ const addUnitValidationFlags = (items, flags = []) => {
   const updatedFlags = [...flags];
 
   for (const item of items || []) {
-    const requestedUnit = normalizeUnit(item.requested_unit);
-    const matchedUnit = normalizeUnit(item.matched_unit);
+    const requestedUnit = normalizeUnit(
+      item.requested_unit
+    );
+
+    const matchedUnit = normalizeUnit(
+      item.matched_unit
+    );
 
     if (
       requestedUnit &&
@@ -167,9 +164,9 @@ const addUnitValidationFlags = (items, flags = []) => {
       requestedUnit !== matchedUnit
     ) {
       updatedFlags.push({
-        severity: "BLOCK",
         code: "UNIT_MISMATCH",
-        message: `Unit mismatch for ${item.product_name || "product"}. Requested: ${requestedUnit}, available unit: ${matchedUnit}.`,
+        severity: "BLOCK",
+        message: `Unit mismatch for ${item.product_name || "product"}. Requested: ${requestedUnit}, available: ${matchedUnit}.`,
       });
     }
   }
@@ -188,21 +185,19 @@ const commitInventoryAndCredit = async (
   session
 ) => {
   if (!customer) {
-    throw new Error("Customer verification is required.");
+    throw new Error("Verified customer is required.");
   }
 
-  // Recheck customer credit limit inside transaction.
+  if (!Number.isFinite(totalAmount) || totalAmount < 0) {
+    throw new Error("Invalid order amount.");
+  }
+
   const updatedCustomer = await Customer.findOneAndUpdate(
     {
       _id: customer._id,
       $expr: {
         $lte: [
-          {
-            $add: [
-              "$current_due",
-              totalAmount,
-            ],
-          },
+          { $add: ["$current_due", totalAmount] },
           "$credit_limit",
         ],
       },
@@ -224,7 +219,6 @@ const commitInventoryAndCredit = async (
     );
   }
 
-  // Deduct stock atomically.
   for (const item of items || []) {
     const quantity = Number(item.requested_qty);
 
@@ -239,9 +233,7 @@ const commitInventoryAndCredit = async (
     const updatedProduct = await Product.findOneAndUpdate(
       {
         _id: item.product_id,
-        stock_qty: {
-          $gte: quantity,
-        },
+        stock_qty: { $gte: quantity },
       },
       {
         $inc: {
@@ -276,6 +268,7 @@ const buildOrderPayload = ({
   items,
   customer,
   ruleResult,
+  attachmentMeta,
 }) => {
   return {
     order_id: orderId,
@@ -284,15 +277,17 @@ const buildOrderPayload = ({
     customer_id: customer?.customer_id || null,
     customer_name: customer?.name || null,
 
-    input_type: inputType || "text",
+    input_type: inputType,
     raw_input: rawInput,
+
+    attachment_meta: attachmentMeta || {},
 
     detected_language:
       extracted?.detected_language || "en",
 
     items,
 
-    total_amount: ruleResult?.totalAmount || 0,
+    total_amount: ruleResult.total_amount || 0,
 
     credit_snapshot: customer
       ? {
@@ -301,13 +296,13 @@ const buildOrderPayload = ({
         }
       : {},
 
-    flags: ruleResult?.flags || [],
+    flags: ruleResult.flags || [],
 
-    decision: ruleResult?.decision || "HOLD",
-    status: ruleResult?.status || "HOLD",
+    decision: ruleResult.decision,
+    status: ruleResult.status,
 
     requires_human_approval:
-      ruleResult?.status !== "APPROVED",
+      ruleResult.requires_human_approval,
 
     approval_history: [],
   };
@@ -329,25 +324,23 @@ const processIncomingOrder = async ({
   const orderId = createOrderId();
 
   const rawInput =
-    text ||
-    audioTranscript ||
-    extractedText ||
-    "";
+    text || audioTranscript || extractedText || "";
 
-  if (!rawInput.trim()) {
+  if (
+    typeof rawInput !== "string" ||
+    !rawInput.trim()
+  ) {
     throw new Error("Order input is empty.");
   }
 
   await writeAuditLog(
     "ORDER_RECEIVED",
     orderId,
-    {
-      inputType,
-      rawInput,
-    }
+    { inputType, rawInput },
+    null,
+    "INFO"
   );
 
-  // Extract products and customer information.
   const extracted = await extractAndMatchOrder(
     rawInput,
     {
@@ -362,7 +355,6 @@ const processIncomingOrder = async ({
     customer: extracted?.customer,
   });
 
-  // If customer could not be verified, do not use another customer.
   const session = await mongoose.startSession();
 
   let createdOrder = null;
@@ -388,40 +380,35 @@ const processIncomingOrder = async ({
         ruleResult.flags || []
       );
 
-      if (
-        flags.some((flag) => flag.severity === "BLOCK")
-      ) {
+      const hasBlock = flags.some(
+        (flag) => flag.severity === "BLOCK"
+      );
+
+      if (hasBlock) {
         ruleResult = {
           ...ruleResult,
           flags,
-          decision: "HOLD",
+          decision: "HOLD_FOR_REVIEW",
           status: "HOLD",
+          requires_human_approval: true,
         };
       } else {
-        ruleResult.flags = flags;
-      }
-
-      // Inventory and credit are committed only for approved orders.
-      if (ruleResult.status === "APPROVED") {
-        if (!customer) {
-          throw new Error(
-            "Cannot approve an order without a verified customer."
-          );
-        }
-
-        const updatedCustomer =
-          await commitInventoryAndCredit(
-            items,
-            customer,
-            ruleResult.totalAmount,
-            session
-          );
-
-        // Store updated customer credit snapshot.
         ruleResult = {
           ...ruleResult,
-          customer: updatedCustomer,
+          flags,
         };
+      }
+
+      // Commit inventory and credit only for approved orders.
+      let finalCustomer = customer;
+
+      if (ruleResult.status === "APPROVED") {
+        finalCustomer = await commitInventoryAndCredit(
+          items,
+          customer,
+          ruleResult.total_amount,
+          session
+        );
       }
 
       const orderPayload = buildOrderPayload({
@@ -430,16 +417,23 @@ const processIncomingOrder = async ({
         rawInput,
         extracted,
         items,
-        customer: ruleResult.customer || customer,
+        customer: finalCustomer,
         ruleResult,
+        attachmentMeta,
       });
-
-      orderPayload.attachment_meta = attachmentMeta || {};
 
       const [order] = await Order.create(
         [orderPayload],
         { session }
       );
+
+      const auditStatus =
+        order.status === "APPROVED"
+          ? "PASS"
+          : order.status === "HOLD" ||
+              order.status === "REJECTED"
+            ? "BLOCK"
+            : "WARN";
 
       await writeAuditLog(
         "ORDER_PROCESSED",
@@ -449,7 +443,8 @@ const processIncomingOrder = async ({
           decision: order.decision,
           totalAmount: order.total_amount,
         },
-        session
+        session,
+        auditStatus
       );
 
       createdOrder = order;
@@ -460,9 +455,9 @@ const processIncomingOrder = async ({
     await writeAuditLog(
       "ORDER_PROCESSING_FAILED",
       orderId,
-      {
-        error: getErrorMessage(error),
-      }
+      { error: getErrorMessage(error) },
+      null,
+      "BLOCK"
     );
 
     throw error;
@@ -503,7 +498,6 @@ const resolveHumanApproval = async ({
         throw new Error("Order not found.");
       }
 
-      // Only pending orders can be approved or rejected.
       if (order.status !== "PENDING_APPROVAL") {
         throw new Error(
           `Order cannot be reviewed in status: ${order.status}`
@@ -529,18 +523,15 @@ const resolveHumanApproval = async ({
         await writeAuditLog(
           "ORDER_REJECTED",
           orderId,
-          {
-            reviewer,
-            reviewerNote,
-          },
-          session
+          { reviewer, reviewerNote },
+          session,
+          "BLOCK"
         );
 
         updatedOrder = order;
         return;
       }
 
-      // Refresh stock and customer before approval.
       const refreshed = await refreshOrderData(
         order.items,
         order.customer,
@@ -566,10 +557,13 @@ const resolveHumanApproval = async ({
         ruleResult.flags || []
       );
 
+      const hasBlock = flags.some(
+        (flag) => flag.severity === "BLOCK"
+      );
+
       if (
-        flags.some((flag) => flag.severity === "BLOCK") ||
+        hasBlock ||
         ruleResult.status === "HOLD" ||
-        ruleResult.status === "REJECTED" ||
         ruleResult.status === "NEEDS_CLARIFICATION"
       ) {
         throw new Error(
@@ -577,18 +571,19 @@ const resolveHumanApproval = async ({
         );
       }
 
-      await commitInventoryAndCredit(
+      const updatedCustomer = await commitInventoryAndCredit(
         items,
         customer,
-        ruleResult.totalAmount,
+        ruleResult.total_amount,
         session
       );
 
       order.items = items;
-      order.total_amount = ruleResult.totalAmount;
+      order.total_amount = ruleResult.total_amount;
+
       order.credit_snapshot = {
-        credit_limit: customer.credit_limit,
-        current_due: customer.current_due + ruleResult.totalAmount,
+        credit_limit: updatedCustomer.credit_limit,
+        current_due: updatedCustomer.current_due,
       };
 
       order.flags = flags;
@@ -612,9 +607,10 @@ const resolveHumanApproval = async ({
         orderId,
         {
           reviewer,
-          totalAmount: ruleResult.totalAmount,
+          totalAmount: ruleResult.total_amount,
         },
-        session
+        session,
+        "PASS"
       );
 
       updatedOrder = order;
