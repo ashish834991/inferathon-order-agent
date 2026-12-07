@@ -1,4 +1,4 @@
-﻿
+
 const Supplier = require('../models/Supplier');
 const express = require('express');
 const multer = require('multer');
@@ -829,9 +829,9 @@ router.post('/', upload.single('file'), async (req, res, next) => {
       : null;
 
     const result = await processIncomingOrder({
+      text: rawText,
       inputType,
-      rawText,
-      fileMeta,
+      attachmentMeta: fileMeta,
 
       customerId:
         req.body.customerId ||
@@ -905,3 +905,4 @@ router.get('/:orderId', async (req, res, next) => {
 });
 
 module.exports = router;
+
