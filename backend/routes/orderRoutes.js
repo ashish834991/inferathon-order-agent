@@ -863,11 +863,11 @@ router.post('/:orderId/approval', async (req, res, next) => {
       req.body.reviewer_note ||
       '';
 
-    const result = await resolveHumanApproval(
-      req.params.orderId,
+    const result = await resolveHumanApproval({
+      orderId: req.params.orderId,
       action,
       reviewerNote
-    );
+    });
 
     res.json(result);
   } catch (err) {
@@ -905,4 +905,5 @@ router.get('/:orderId', async (req, res, next) => {
 });
 
 module.exports = router;
+
 
