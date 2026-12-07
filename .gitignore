@@ -6,3 +6,7 @@ backend/.env
 frontend/.env
 backend/uploads/
 *.log
+
+backend/routes/orderRoutes.backup.js
+backend/sie-model-check.txt
+frontend/supplier-module-changes.patch

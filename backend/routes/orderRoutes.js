@@ -31,8 +31,7 @@ router.post('/suppliers', async (req, res, next) => {
       email,
       address,
       products,
-      rating,
-      reliability_score
+      rating
     } = req.body;
 
     if (!supplier_id || !name || !phone) {
@@ -60,8 +59,7 @@ router.post('/suppliers', async (req, res, next) => {
       email,
       address,
       products: products || [],
-      rating,
-      reliability_score
+      rating
     });
 
     res.status(201).json({
@@ -134,35 +132,16 @@ router.get('/suppliers/product/:skuCode', async (req, res, next) => {
 
 // =====================================
 // SMART SUPPLIER RECOMMENDATION AGENT
-// Uses live supplier records for the requested SKU.
-// Missing optional metrics are excluded and remaining weights are normalized.
+// =====================================
+
+// Price: 50%, Delivery: 30%, Rating: 20%
 router.get('/suppliers/recommend/:skuCode', async (req, res, next) => {
   try {
-    const skuCode = String(req.params.skuCode || '').trim();
+    const skuCode = req.params.skuCode;
 
-    if (!skuCode) {
-      return res.status(400).json({
-        success: false,
-        message: 'A valid SKU code is required.'
-      });
-    }
-
-    const requestedQuantity =
-      req.query.quantity === undefined || req.query.quantity === ''
-        ? null
-        : Number(req.query.quantity);
-
-    if (
-      requestedQuantity !== null &&
-      (!Number.isFinite(requestedQuantity) || requestedQuantity <= 0)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: 'Quantity must be a positive number.'
-      });
-    }
-
-    const product = await Product.findOne({ sku_code: skuCode }).lean();
+    const product = await Product.findOne({
+      sku_code: skuCode
+    }).lean();
 
     if (!product) {
       return res.status(404).json({
@@ -177,26 +156,32 @@ router.get('/suppliers/recommend/:skuCode', async (req, res, next) => {
     }).lean();
 
     const candidates = suppliers
-      .map((supplier) => {
+      .map(supplier => {
         const supplierProduct = (supplier.products || []).find(
-          (item) => item.sku_code === skuCode
+          item => item.sku_code === skuCode
         );
 
         if (!supplierProduct) return null;
 
-        const purchasePrice = Number(supplierProduct.purchase_price);
-        const leadTimeDays = Number(supplierProduct.lead_time_days);
-        const minOrderQty = Number(supplierProduct.min_order_qty);
-        const ratingValue = Number(supplier.rating);
-        const reliabilityValue = Number(supplier.reliability_score);
+        const purchasePrice = Number(
+          supplierProduct.purchase_price
+        );
+
+        const leadTimeDays = Number(
+          supplierProduct.lead_time_days
+        );
+
+        const minOrderQty = Number(
+          supplierProduct.min_order_qty
+        );
+
+        const rating = Number(supplier.rating);
 
         if (
           !Number.isFinite(purchasePrice) ||
           purchasePrice < 0 ||
           !Number.isFinite(leadTimeDays) ||
-          leadTimeDays < 0 ||
-          !Number.isFinite(minOrderQty) ||
-          minOrderQty < 1
+          leadTimeDays < 0
         ) {
           return null;
         }
@@ -205,23 +190,13 @@ router.get('/suppliers/recommend/:skuCode', async (req, res, next) => {
           supplier_id: supplier.supplier_id,
           name: supplier.name,
           phone: supplier.phone,
-          email: supplier.email || null,
-          rating: Number.isFinite(ratingValue) && ratingValue > 0
-            ? Math.min(5, ratingValue)
-            : null,
-          reliability_score:
-            Number.isFinite(reliabilityValue) &&
-            reliabilityValue >= 0 &&
-            reliabilityValue <= 100
-              ? reliabilityValue
-              : null,
+          email: supplier.email,
+          rating: Number.isFinite(rating) ? rating : 0,
           purchase_price: purchasePrice,
           lead_time_days: leadTimeDays,
-          min_order_qty: minOrderQty,
-          meets_moq:
-            requestedQuantity === null
-              ? null
-              : requestedQuantity >= minOrderQty
+          min_order_qty: Number.isFinite(minOrderQty)
+            ? minOrderQty
+            : 0
         };
       })
       .filter(Boolean);
@@ -232,138 +207,92 @@ router.get('/suppliers/recommend/:skuCode', async (req, res, next) => {
         agent: 'SMART_SUPPLIER_RECOMMENDATION',
         sku_code: skuCode,
         product_name: product.name,
-        requested_quantity: requestedQuantity,
         total_suppliers: 0,
         recommended_supplier: null,
-        ranked_suppliers: [],
-        message: 'No active supplier with valid pricing and delivery data is mapped to this product.'
+        message: 'No active supplier is mapped to this product.'
       });
     }
 
+    const minPrice = Math.min(
+      ...candidates.map(item => item.purchase_price)
+    );
+
+    const maxPrice = Math.max(
+      ...candidates.map(item => item.purchase_price)
+    );
+
+    const minLeadTime = Math.min(
+      ...candidates.map(item => item.lead_time_days)
+    );
+
+    const maxLeadTime = Math.max(
+      ...candidates.map(item => item.lead_time_days)
+    );
+
     const scoreLowerIsBetter = (value, min, max) =>
-      max === min ? 100 : ((max - value) / (max - min)) * 100;
+      max === min
+        ? 100
+        : ((max - value) / (max - min)) * 100;
 
-    const metricDefinitions = [
-      { key: 'purchase_price', scoreKey: 'price_score', weight: 40, lowerIsBetter: true },
-      { key: 'lead_time_days', scoreKey: 'delivery_score', weight: 25, lowerIsBetter: true },
-      { key: 'rating', scoreKey: 'rating_score', weight: 20, lowerIsBetter: false },
-      { key: 'min_order_qty', scoreKey: 'moq_score', weight: 15, lowerIsBetter: true },
-      { key: 'reliability_score', scoreKey: 'reliability_score', weight: 15, lowerIsBetter: false }
-    ];
+    const rankedSuppliers = candidates.map(supplier => {
+      const priceScore = scoreLowerIsBetter(
+        supplier.purchase_price,
+        minPrice,
+        maxPrice
+      );
 
-    const availableMetrics = metricDefinitions.filter((metric) =>
-      candidates.some((candidate) =>
-        Number.isFinite(candidate[metric.key]) &&
-        // Rating 0 is treated as unavailable, not as a poor verified rating.
-        !(metric.key === 'rating' && candidate[metric.key] <= 0)
-      )
-    );
+      const deliveryScore = scoreLowerIsBetter(
+        supplier.lead_time_days,
+        minLeadTime,
+        maxLeadTime
+      );
 
-    const totalWeight = availableMetrics.reduce(
-      (sum, metric) => sum + metric.weight,
-      0
-    );
+      const ratingScore = Math.max(
+        0,
+        Math.min(100, (supplier.rating / 5) * 100)
+      );
 
-    const metricRanges = {};
-    for (const metric of availableMetrics) {
-      const values = candidates
-        .map((candidate) => candidate[metric.key])
-        .filter((value) =>
-          Number.isFinite(value) &&
-          !(metric.key === 'rating' && value <= 0)
-        );
-
-      metricRanges[metric.key] = {
-        min: Math.min(...values),
-        max: Math.max(...values),
-        average: values.reduce((sum, value) => sum + value, 0) / values.length
-      };
-    }
-
-    const rankedSuppliers = candidates.map((supplier) => {
-      const scoreBreakdown = {};
-      let weightedScore = 0;
-      let usedWeight = 0;
-
-      for (const metric of availableMetrics) {
-        const range = metricRanges[metric.key];
-        const rawValue = supplier[metric.key];
-        const value = Number.isFinite(rawValue) &&
-          !(metric.key === 'rating' && rawValue <= 0)
-            ? rawValue
-            : range.average;
-
-        let score;
-        if (metric.key === 'rating') {
-          score = Math.max(0, Math.min(100, (value / 5) * 100));
-        } else if (metric.key === 'reliability_score') {
-          score = Math.max(0, Math.min(100, value));
-        } else if (metric.key === 'min_order_qty' && requestedQuantity !== null) {
-          score = requestedQuantity >= supplier.min_order_qty
-            ? 100
-            : Math.max(0, (requestedQuantity / supplier.min_order_qty) * 100);
-        } else {
-          score = scoreLowerIsBetter(value, range.min, range.max);
-        }
-
-        scoreBreakdown[metric.scoreKey] = Number(score.toFixed(2));
-        weightedScore += score * metric.weight;
-        usedWeight += metric.weight;
-      }
-
-      const recommendationScore = usedWeight
-        ? Number((weightedScore / usedWeight).toFixed(2))
-        : 0;
-
-      const reasons = [];
-      if (supplier.purchase_price === metricRanges.purchase_price?.min) {
-        reasons.push('Lowest purchase price');
-      }
-      if (supplier.lead_time_days === metricRanges.lead_time_days?.min) {
-        reasons.push('Fastest delivery');
-      }
-      if (supplier.rating !== null && supplier.rating >= 4) {
-        reasons.push('Strong supplier rating');
-      }
-      if (requestedQuantity !== null && supplier.meets_moq) {
-        reasons.push('Meets requested quantity');
-      }
-      if (supplier.reliability_score !== null && supplier.reliability_score >= 80) {
-        reasons.push('High reliability score');
-      }
+      const totalScore = Number(
+        (
+          priceScore * 0.5 +
+          deliveryScore * 0.3 +
+          ratingScore * 0.2
+        ).toFixed(2)
+      );
 
       return {
         ...supplier,
-        score_breakdown: scoreBreakdown,
-        recommendation_score: recommendationScore,
-        recommendation_reasons: reasons
+
+        score_breakdown: {
+          price_score: Number(priceScore.toFixed(2)),
+          delivery_score: Number(deliveryScore.toFixed(2)),
+          rating_score: Number(ratingScore.toFixed(2))
+        },
+
+        recommendation_score: totalScore
       };
     }).sort((a, b) =>
       b.recommendation_score - a.recommendation_score ||
-      a.purchase_price - b.purchase_price ||
-      a.lead_time_days - b.lead_time_days
+      a.purchase_price - b.purchase_price
     );
 
     const recommendedSupplier = rankedSuppliers[0];
 
-    const scoringWeights = {};
-    for (const metric of availableMetrics) {
-      scoringWeights[metric.scoreKey] =
-        `${Number(((metric.weight / totalWeight) * 100).toFixed(1))}%`;
-    }
-
     res.json({
       success: true,
       agent: 'SMART_SUPPLIER_RECOMMENDATION',
+
+      scoring_weights: {
+        price: '50%',
+        delivery_time: '30%',
+        supplier_rating: '20%'
+      },
+
       sku_code: skuCode,
       product_name: product.name,
-      requested_quantity: requestedQuantity,
       total_suppliers: rankedSuppliers.length,
-      scoring_weights: scoringWeights,
-      metrics_used: availableMetrics.map((metric) => metric.scoreKey),
       recommended_supplier: recommendedSupplier,
-      ranked_suppliers: rankedSuppliers,
-      message: 'Supplier ranking calculated from current active supplier records.'
+      ranked_suppliers: rankedSuppliers
     });
   } catch (err) {
     next(err);
@@ -400,9 +329,37 @@ const upload = multer({
 // GET ALL ORDERS
 // =====================================
 
-router.get('/', async (_req, res, next) => {
+
+router.get('/', async (req, res, next) => {
   try {
-    const orders = await Order.find()
+    const status = String(req.query.status || '')
+      .trim()
+      .toUpperCase();
+
+    const filter = {};
+
+    // Apply status filter when a specific status is selected
+    if (status && !['ALL', 'ALL STATUSES'].includes(status)) {
+      const allowedStatuses = [
+        'PENDING_APPROVAL',
+        'APPROVED',
+        'AUTO_APPROVED',
+        'REJECTED',
+        'HOLD',
+        'NEEDS_CLARIFICATION'
+      ];
+
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid order status'
+        });
+      }
+
+      filter.status = status;
+    }
+
+    const orders = await Order.find(filter)
       .sort({ createdAt: -1 })
       .limit(100);
 
@@ -411,6 +368,7 @@ router.get('/', async (_req, res, next) => {
     next(err);
   }
 });
+
 
 // =====================================
 // PRODUCT AND CUSTOMER CATALOG
