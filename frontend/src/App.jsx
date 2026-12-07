@@ -14,7 +14,7 @@ import {
 
 const API_BASE =
   import.meta.env.VITE_API_BASE_URL ||
-  'http://localhost:5000/api';
+  'https://inferathon-order-agent.onrender.com/api';
 
 // =====================================
 // SAMPLE ORDER PROMPTS
@@ -2302,3 +2302,4 @@ async function loadSupplierRecommendation(sku, quantity = '') {
     </div>
   );
 }
+
